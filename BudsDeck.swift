@@ -104,8 +104,8 @@ func frame(_ cmd: UInt16, seq: UInt8, _ payload: [UInt8] = []) -> [UInt8] {
 }
 
 /// Pull whole frames out of `buf`, leaving any partial tail in place.
-func takeFrames(_ buf: inout [UInt8]) -> [(cmd: UInt16, payload: [UInt8])] {
-    var out: [(UInt16, [UInt8])] = [], i = 0
+func takeFrames(_ buf: inout [UInt8]) -> [(cmd: UInt16, seq: UInt8, payload: [UInt8])] {
+    var out: [(UInt16, UInt8, [UInt8])] = [], i = 0
     while i < buf.count {
         guard buf[i] == 0xAA else { i += 1; continue }
         var p = i + 1, shift = 0, done = false
@@ -116,11 +116,27 @@ func takeFrames(_ buf: inout [UInt8]) -> [(cmd: UInt16, payload: [UInt8])] {
         let len = Int(buf[p + 5]) | Int(buf[p + 6]) << 8
         let end = p + 7 + len
         guard end <= buf.count else { break }
-        out.append((cmd, Array(buf[(p + 7)..<end])))
+        out.append((cmd, buf[p + 4], Array(buf[(p + 7)..<end])))
         i = end
     }
     buf.removeFirst(min(i, buf.count))
     return out
+}
+
+/// Answers to requests the buds send on connect, as HeyMelody gives them (QuickBuds docs, section 11).
+/// Nord Buds 3 Pro asks for the time (0x0500) and resets the link 3–5 s after every connect when
+/// nobody answers (QuickBuds issue #2, packet capture); BudsDeck answered nothing before 0.4.0.
+/// Buds 3 never asks (tested 2026-12-11), which is why it was unaffected.
+func replyPayload(to cmd: UInt16, now: Date = Date()) -> [UInt8]? {
+    switch cmd {
+    case 0x0500:   // time: status, Unix seconds u32 LE
+        let t = UInt32(truncatingIfNeeded: Int(now.timeIntervalSince1970))
+        return [0, UInt8(t & 0xFF), UInt8(t >> 8 & 0xFF), UInt8(t >> 16 & 0xFF), UInt8(t >> 24)]
+    case 0x050C: return [0, 1, 0]   // foreground app on the buds' list: no
+    case 0x051C: return [0, 0, 0]   // app capabilities: fast discovery off
+    case 0x051D: return [1]         // phone spatial mode: none
+    default: return nil
+    }
 }
 
 func bitmap(_ bit: Int) -> [UInt8] { let v = 1 << bit; return [UInt8(v & 0xFF), UInt8(v >> 8)] }
@@ -425,9 +441,17 @@ final class BudsLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         }
     }
 
+    private func writeNow(_ f: [UInt8]) {
+        if viaGATT { gatt.write(f) } else if let ch = channel, ch.isOpen() { var f = f; _ = ch.writeSync(&f, length: UInt16(f.count)) }
+    }
+
     private func receive(_ bytes: [UInt8]) {
         rx += bytes
-        for f in takeFrames(&rx) { handle(f.cmd, f.payload) }
+        for f in takeFrames(&rx) {
+            // Answer at once, before the post-open delay: the buds ask within ~0.4 s of connecting.
+            if let r = replyPayload(to: f.cmd) { writeNow(frame(f.cmd | 0x8000, seq: f.seq, r)) }
+            handle(f.cmd, f.payload)
+        }
         onChange()
     }
 
@@ -1309,6 +1333,13 @@ if CommandLine.arguments.contains("--selftest") {
     let fs = takeFrames(&buf)
     precondition(fs.count == 2 && fs[0].cmd == 0x8106 && fs[1].payload == [0, 1, 1, 0x00, 0x02])
     precondition(buf == [0xAA, 0x0C])  // partial tail kept
+    // Time request from a Nord Buds 3 Pro capture (QuickBuds issue #2): seq 0x14, answered with Unix time.
+    var tr: [UInt8] = [0xAA, 0x0B, 0, 0, 0x00, 0x05, 0x14, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00]
+    let req = takeFrames(&tr)
+    precondition(req.count == 1 && req[0].cmd == 0x0500 && req[0].seq == 0x14)
+    let ans = replyPayload(to: req[0].cmd, now: Date(timeIntervalSince1970: 0x6750_1234))!
+    precondition(frame(req[0].cmd | 0x8000, seq: req[0].seq, ans) == [0xAA, 0x0C, 0, 0, 0x00, 0x85, 0x14, 0x05, 0x00, 0x00, 0x34, 0x12, 0x50, 0x67])
+    precondition(replyPayload(to: 0x0106) == nil)   // never answer replies or ordinary pushes
     let l = BudsLink()
     l.store = UserDefaults(suiteName: "budsdeck.selftest")!
     l.store.removePersistentDomain(forName: "budsdeck.selftest")
