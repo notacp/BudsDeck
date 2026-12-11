@@ -127,6 +127,93 @@ func bitmap(_ bit: Int) -> [UInt8] { let v = 1 << bit; return [UInt8(v & 0xFF), 
 
 // MARK: - Link to the buds
 
+/// The same control protocol over GATT, on the classic connection macOS already has open.
+/// Fallback for buds whose RFCOMM channel never answers: the buds take a single RFCOMM control
+/// connection (a phone app may hold it), while GATT answered in 0.1 s on Buds 3 even with
+/// BudsDeck holding RFCOMM (tested 2026-12-11). Frames are identical: commands go to `0100079A`,
+/// replies and pushes arrive on `0200079A`.
+final class GATTLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    static let service = CBUUID(string: "0000079A-D102-11E1-9B23-00025B00A5A5")
+    static let writeID = CBUUID(string: "0100079A-D102-11E1-9B23-00025B00A5A5")
+    static let notifyID = CBUUID(string: "0200079A-D102-11E1-9B23-00025B00A5A5")
+    var onData: ([UInt8]) -> Void = { _ in }
+    /// Once per open: true when ready to write, false when it failed or closed.
+    var onState: (Bool) -> Void = { _ in }
+    private var central: CBCentralManager?
+    private var peripheral: CBPeripheral?
+    private var writer: CBCharacteristic?
+    private var pending: [Data] = []
+    private var name: String?
+    /// Why the last open failed, for diagnostics ("no_service", "ambiguous", "error").
+    private(set) var failure: String?
+    var isOpen: Bool { writer != nil && peripheral?.state == .connected }
+
+    func open(named: String) {
+        close(); name = named; failure = nil
+        if let central, central.state == .poweredOn { attach(central) }
+        else if central == nil { central = CBCentralManager(delegate: self, queue: .main) }
+    }
+
+    func write(_ frame: [UInt8]) { pending.append(Data(frame)); flush() }
+
+    /// Drops this app's GATT link only; the audio connection stays up. Never calls onState.
+    func close() {
+        if let peripheral { peripheral.delegate = nil; central?.cancelPeripheralConnection(peripheral) }
+        peripheral = nil; writer = nil; pending.removeAll(); name = nil
+    }
+
+    private func fail(_ why: String) {
+        guard name != nil else { return }
+        failure = why; close(); onState(false)
+    }
+
+    private func attach(_ central: CBCentralManager) {
+        // CoreBluetooth hides the address, so only an unambiguous name match is safe.
+        let found = central.retrieveConnectedPeripherals(withServices: [Self.service]).filter { $0.name == name }
+        guard found.count == 1, let p = found.first else { return fail(found.isEmpty ? "no_service" : "ambiguous") }
+        peripheral = p; p.delegate = self
+        central.connect(p)
+    }
+
+    private func flush() {
+        guard let peripheral, let writer else { return }
+        while !pending.isEmpty, peripheral.canSendWriteWithoutResponse {
+            peripheral.writeValue(pending.removeFirst(), for: writer, type: .withoutResponse)
+        }
+    }
+
+    func centralManagerDidUpdateState(_ c: CBCentralManager) {
+        guard name != nil, peripheral == nil else { return }
+        if c.state == .poweredOn { attach(c) } else if c.state != .unknown && c.state != .resetting { fail("error") }
+    }
+    func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) { p.discoverServices([Self.service]) }
+    func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) { fail("error") }
+    func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        guard p === peripheral else { return }
+        fail("closed")
+    }
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        guard let s = p.services?.first(where: { $0.uuid == Self.service }) else { return fail("no_service") }
+        p.discoverCharacteristics([Self.writeID, Self.notifyID], for: s)
+    }
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+        let chars = s.characteristics ?? []
+        guard let w = chars.first(where: { $0.uuid == Self.writeID }),
+              let n = chars.first(where: { $0.uuid == Self.notifyID }) else { return fail("no_service") }
+        writer = w
+        p.setNotifyValue(true, for: n)
+    }
+    func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
+        guard c.uuid == Self.notifyID else { return }
+        if error != nil || !c.isNotifying { return fail("error") }
+        onState(true); flush()
+    }
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+        if let v = c.value { onData([UInt8](v)) }
+    }
+    func peripheralIsReady(toSendWriteWithoutResponse p: CBPeripheral) { flush() }
+}
+
 final class BudsLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     static let serviceUUID: IOBluetoothSDPUUID = {
         let hex = "0000079ad10211e19b2300025b00a5a5"
@@ -154,12 +241,21 @@ final class BudsLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     /// Model code the buds report (0x8103), e.g. "063C14" on OnePlus Buds 3. Same for every
     /// unit of a model, so it identifies unknown models without anything personal.
     var productID: String?
-    /// Reports why connecting failed (permission, no device, timeout); the model forwards it.
-    var onFailure: (String) -> Void = { _ in }
+    /// Reports why connecting failed (permission, no device, timeout) with diagnostic fields.
+    var onFailure: (_ reason: String, _ extra: [String: Any]) -> Void = { _, _ in }
+    let gatt = GATTLink()
+    /// True while the control link runs over GATT instead of RFCOMM.
+    private(set) var viaGATT = false
+    /// Forces one transport ("rfcomm" / "gatt"); for `--probe`.
+    var forcedTransport: String?
     /// The buds only report the case while docked / lid recently open, so keep the last reading.
     var store = UserDefaults.standard
     /// Keyed per device so a second pair of buds never shows the first pair's case.
     private var caseKey: String { "case-" + (device?.addressString ?? "") }
+    /// Per device: the last model code read (diagnostics when a later connect fails) and
+    /// "gatt" once RFCOMM timed out but GATT worked, so reconnects skip the 10 s wait.
+    private var pidKey: String { "pid-" + (device?.addressString ?? "") }
+    private var transportKey: String { "transport-" + (device?.addressString ?? "") }
     var lastCase: (level: Int, charging: Bool, at: Date)? {
         guard let d = store.dictionary(forKey: caseKey), let at = d["at"] as? Date,
               let level = d["level"] as? Int else { return nil }
@@ -195,39 +291,87 @@ final class BudsLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     /// Forget everything about the last connection so the panel never shows stale data.
     func resetState() {
         device = nil; channel = nil; opening = false; ready = false
+        gatt.close(); viaGATT = false
         queue.removeAll(); rx.removeAll()
         battery = [:]; mode = nil; eq = nil; customEQs = []; inEar = [:]; noiseNotice = nil; productID = nil
     }
 
     func ensureOpen() {
-        if channel?.isOpen() == true || opening { return }
+        if channel?.isOpen() == true || gatt.isOpen || opening { return }
         ready = false
         guard let dev = deviceProvider() else {
             resetState(); lastError = nil; onChange()  // the header already says "No buds connected"
             // Not a failure if compatible buds are paired but just not connected right now.
-            if !BudsLink.hasPairedCompatible() { onFailure("no_compatible_device") }
+            if !BudsLink.hasPairedCompatible() { onFailure("no_compatible_device", [:]) }
             return
         }
         device = dev
+        if (forcedTransport ?? store.string(forKey: transportKey)) == "gatt" { return openGATT(afterTimeout: false) }
         let rec = (dev.services as? [IOBluetoothSDPServiceRecord])?
             .first { $0.matchesUUIDArray([BudsLink.serviceUUID]) }
         var chID: BluetoothRFCOMMChannelID = 0
         guard rec?.getRFCOMMChannelID(&chID) == kIOReturnSuccess else {
-            lastError = "No control channel"; onChange(); onFailure("no_control_channel"); return
+            lastError = "No control channel"; onChange(); onFailure("no_control_channel", [:]); return
         }
         var ch: IOBluetoothRFCOMMChannel?
         let r = dev.openRFCOMMChannelAsync(&ch, withChannelID: chID, delegate: self)
         guard r == kIOReturnSuccess, let ch else {
             lastError = "Couldn't reach the earbuds"; channel = nil; queue.removeAll(); onChange()
-            onFailure("open_failed"); return
+            onFailure("open_failed", [:]); return
         }
         channel = ch; opening = true
         // If the open never completes, give up so the next refresh can retry.
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self, self.opening, self.channel === ch else { return }
-            ch.close(); self.channel = nil; self.opening = false; self.queue.removeAll()
-            self.lastError = "Couldn't reach the earbuds"; self.onChange()
-            self.onFailure("timeout")
+            ch.close(); self.channel = nil; self.opening = false
+            if self.forcedTransport == "rfcomm" { self.queue.removeAll(); self.lastError = "Couldn't reach the earbuds"; self.onChange(); return }
+            self.openGATT(afterTimeout: true)   // queued commands wait for whichever link opens
+        }
+    }
+
+    /// Opens the GATT link. After an RFCOMM timeout, reports the timeout once GATT has an answer.
+    private func openGATT(afterTimeout: Bool) {
+        guard let name = device?.name else { return }
+        opening = true
+        let ever = store.string(forKey: pidKey)
+        func report(_ gattResult: String) {
+            guard afterTimeout else { return }
+            var extra: [String: Any] = ["gatt": gattResult, "ever_connected": ever != nil]
+            if let ever { extra["product_id"] = ever }
+            onFailure("timeout", extra)
+        }
+        gatt.onData = { [weak self] bytes in self?.receive(bytes) }
+        gatt.onState = { [weak self] ok in
+            guard let self else { return }
+            opening = false
+            if ok {
+                viaGATT = true; lastError = nil
+                if afterTimeout { store.set("gatt", forKey: transportKey) }
+                report("ok")
+                // Same on-open burst as RFCOMM: give it a second before sending.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    guard let self, viaGATT else { return }
+                    ready = true; flush()
+                }
+            } else {
+                let why = gatt.failure ?? "error"
+                // GATT was preferred but failed: retry RFCOMM next time. Not on "closed" (buds in the case).
+                if why != "closed" && !afterTimeout { store.removeObject(forKey: transportKey) }
+                viaGATT = false; ready = false
+                if why == "closed" { resetState() } else { lastError = "Couldn't reach the earbuds"; queue.removeAll() }
+                report(why)
+                if !afterTimeout && why != "closed" { onFailure("gatt_failed", ["gatt": why]) }
+            }
+            onChange()
+        }
+        gatt.open(named: name)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self, opening, !gatt.isOpen else { return }
+            gatt.close(); opening = false; queue.removeAll()
+            store.removeObject(forKey: transportKey)
+            lastError = "Couldn't reach the earbuds"; onChange()
+            report("timeout")
+            if !afterTimeout { onFailure("gatt_failed", ["gatt": "timeout"]) }
         }
     }
 
@@ -235,7 +379,7 @@ final class BudsLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         ensureOpen()
         // No connection and none in progress: drop it. Queueing would replay stale
         // commands (including settings changes) whenever the buds reconnect.
-        guard channel != nil else { return }
+        guard channel != nil || opening || gatt.isOpen else { return }   // GATT has no channel object
         seq = seq &+ 1; if seq == 0 { seq = 1 }
         queue.append(frame(cmd.rawValue, seq: seq, payload))
         flush()
@@ -268,11 +412,23 @@ final class BudsLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     private func flush() {
-        guard ready, let ch = channel, ch.isOpen() else { return }
+        guard ready else { return }
+        if viaGATT {
+            guard gatt.isOpen else { return }
+            while !queue.isEmpty { gatt.write(queue.removeFirst()) }
+            return
+        }
+        guard let ch = channel, ch.isOpen() else { return }
         while !queue.isEmpty {
             var f = queue.removeFirst()
             _ = ch.writeSync(&f, length: UInt16(f.count))
         }
+    }
+
+    private func receive(_ bytes: [UInt8]) {
+        rx += bytes
+        for f in takeFrames(&rx) { handle(f.cmd, f.payload) }
+        onChange()
     }
 
     // MARK: IOBluetoothRFCOMMChannelDelegate
@@ -282,7 +438,7 @@ final class BudsLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         opening = false
         guard status == kIOReturnSuccess else {
             lastError = "Couldn't reach the earbuds"; channel = nil; queue.removeAll(); onChange()
-            onFailure("open_failed"); return
+            onFailure("open_failed", [:]); return
         }
         lastError = nil
         // The buds push a host-list notification right after open and drop
@@ -299,9 +455,7 @@ final class BudsLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     func rfcommChannelData(_ ch: IOBluetoothRFCOMMChannel!, data ptr: UnsafeMutableRawPointer!, length: Int) {
-        rx += UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt8.self), count: length)
-        for f in takeFrames(&rx) { handle(f.cmd, f.payload) }
-        onChange()
+        receive(Array(UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt8.self), count: length)))
     }
 
     private func handle(_ cmd: UInt16, _ p: [UInt8]) {
@@ -336,6 +490,7 @@ final class BudsLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
             eq = Int(p[1])
         case Cmd.productGet.rawValue | 0x8000 where p.count >= 4 && p[0] == 0:
             productID = String(format: "%02X%02X%02X", p[3], p[2], p[1])
+            if device != nil { store.set(productID, forKey: pidKey) }
         case Cmd.eqListGet.rawValue | 0x8000:
             customEQs = parseEQList(p)
         default: break  // other notifications (e.g. 0x0204 host list) ignored
@@ -374,25 +529,34 @@ enum Telemetry {
         return id
     }
 
-    /// Known model names. The Bluetooth name is user-editable ("Alex's OnePlus Buds 3"),
-    /// so it is never sent as-is: only a canonical name from this list, or "other".
-    /// Longer names first so "Buds Pro 3" wins over "Buds 3".
+    /// Known model names (HeyMelody's model list, ASCII names, plus realme). The Bluetooth name
+    /// is user-editable ("Alex's OnePlus Buds 3"), so it is never sent as-is: only a canonical
+    /// name from this list, or "other". The longest match wins, so "Nord Buds 4 Pro" never
+    /// reports as "Nord Buds" (it did before 0.4.0).
     static let knownModels = [
-        "OnePlus Nord Buds 3 Pro", "OnePlus Nord Buds 3r", "OnePlus Nord Buds 3", "OnePlus Nord Buds 2r",
-        "OnePlus Nord Buds 2", "OnePlus Nord Buds", "OnePlus Buds Pro 3", "OnePlus Buds Pro 2R",
-        "OnePlus Buds Pro 2", "OnePlus Buds Pro", "OnePlus Buds Z2", "OnePlus Buds Z", "OnePlus Buds 4",
-        "OnePlus Buds 3", "OnePlus Buds", "OPPO Enco X3", "OPPO Enco X2", "OPPO Enco X", "OPPO Enco Air4 Pro",
-        "OPPO Enco Air4", "OPPO Enco Air3 Pro", "OPPO Enco Air3", "OPPO Enco Air2 Pro", "OPPO Enco Air2",
-        "OPPO Enco Air", "OPPO Enco Buds3 Pro", "OPPO Enco Buds3", "OPPO Enco Buds2 Pro", "OPPO Enco Buds2",
-        "OPPO Enco Free3", "OPPO Enco Free2", "realme Buds Air 7 Pro", "realme Buds Air 7", "realme Buds Air 6 Pro",
-        "realme Buds Air 6", "realme Buds Air 5 Pro", "realme Buds Air 5", "realme Buds T310", "realme Buds T300",
+        "OPPO Enco Air", "OPPO Enco Air 3i", "OPPO Enco Air Lite", "OPPO Enco Air2", "OPPO Enco Air2 Pro",
+        "OPPO Enco Air2i", "OPPO Enco Air3", "OPPO Enco Air3 Pro", "OPPO Enco Air3i", "OPPO Enco Air3s",
+        "OPPO Enco Air4", "OPPO Enco Air4 Pro", "OPPO Enco Air4i", "OPPO Enco Air4s", "OPPO Enco Air5",
+        "OPPO Enco Air5 Pro", "OPPO Enco Air5s", "OPPO Enco Buds", "OPPO Enco Buds2", "OPPO Enco Buds2 Pro",
+        "OPPO Enco Buds3", "OPPO Enco Buds3 Pro", "OPPO Enco Buds3 Pro+", "OPPO Enco Buds3s", "OPPO Enco Clip",
+        "OPPO Enco Clip2", "OPPO Enco Free", "OPPO Enco Free2", "OPPO Enco Free2i", "OPPO Enco Free3",
+        "OPPO Enco Free4", "OPPO Enco M31", "OPPO Enco M33", "OPPO Enco Play", "OPPO Enco R", "OPPO Enco R Pro",
+        "OPPO Enco R2", "OPPO Enco R3", "OPPO Enco R3 Pro", "OPPO Enco R4", "OPPO Enco R5", "OPPO Enco W31",
+        "OPPO Enco W51", "OPPO Enco X", "OPPO Enco X2", "OPPO Enco X3", "OPPO Enco X3i", "OPPO Enco X3s",
+        "OPPO Enco X4", "OnePlus Buds", "OnePlus Buds 3", "OnePlus Buds 3V", "OnePlus Buds 4", "OnePlus Buds Ace",
+        "OnePlus Buds Ace 2", "OnePlus Buds Ace 3", "OnePlus Buds Clip", "OnePlus Buds N", "OnePlus Buds Pro",
+        "OnePlus Buds Pro 2", "OnePlus Buds Pro 2R", "OnePlus Buds Pro 3", "OnePlus Buds Pro 4", "OnePlus Buds V",
+        "OnePlus Buds Z", "OnePlus Buds Z2", "OnePlus Bullets Wireless Z3", "OnePlus BulletsWireless Z2 ANC",
+        "OnePlus Flow Buds", "OnePlus Nord Buds", "OnePlus Nord Buds 2", "OnePlus Nord Buds 2r",
+        "OnePlus Nord Buds 3", "OnePlus Nord Buds 3 Pro", "OnePlus Nord Buds 3r", "OnePlus Nord Buds 4",
+        "OnePlus Nord Buds 4 Pro", "OnePlus Nord Buds CE", "realme Buds Air 7 Pro", "realme Buds Air 7",
+        "realme Buds Air 6 Pro", "realme Buds Air 6", "realme Buds Air 5 Pro", "realme Buds Air 5",
+        "realme Buds T310", "realme Buds T300",
     ]
-
     static func modelName(_ bluetoothName: String) -> String {
         let n = bluetoothName.lowercased()
-        return knownModels.first { n.contains($0.lowercased()) } ?? "other"
+        return knownModels.filter { n.contains($0.lowercased()) }.max { $0.count < $1.count } ?? "other"
     }
-
     /// Earbuds fields for an event: canonical model name (never the Bluetooth name) and model code.
     static func budsProps(name: String?, productID: String?) -> [String: Any] {
         var p: [String: Any] = [:]
@@ -776,10 +940,11 @@ final class BudsModel: ObservableObject {
             if let m = link.mode, ancVariants.contains(where: { $0.bit == m }) { ancBit = m }
             objectWillChange.send()
         }
-        link.onFailure = { [weak self] reason in
+        link.onFailure = { [weak self] reason, extra in
             UserDefaults.standard.set(reason, forKey: "lastFailureReason")
             let buds = Telemetry.budsProps(name: self?.link.device?.name, productID: self?.link.productID)
-            Telemetry.captureDaily("connect_failed", key: "connect_failed-" + reason, extra: buds.merging(["reason": reason]) { $1 })
+            Telemetry.captureDaily("connect_failed", key: "connect_failed-" + reason,
+                                   extra: buds.merging(extra) { $1 }.merging(["reason": reason]) { $1 })
         }
         MicRouter.onChange = { [weak self] in self?.objectWillChange.send() }
         MicRouter.start()
@@ -798,7 +963,8 @@ final class BudsModel: ObservableObject {
             // Once a day at most, and only on days the buds actually connect (and the model
             // code has been read), so "active" means used with earbuds.
             if let name = link.device?.name, let pid = link.productID {
-                Telemetry.captureDaily("app_active", extra: Telemetry.budsProps(name: name, productID: pid))
+                Telemetry.captureDaily("app_active", extra: Telemetry.budsProps(name: name, productID: pid)
+                    .merging(["transport": link.viaGATT ? "gatt" : "rfcomm"]) { $1 })
             }
             Updater.checkIfDue { [weak self] in self?.objectWillChange.send() }
         }
@@ -1201,6 +1367,9 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(Telemetry.modelName("OnePlus Buds Pro 3") == "OnePlus Buds Pro 3")
     precondition(Telemetry.modelName("Alex's earbuds") == "other")
     precondition(Telemetry.budsProps(name: "Sam's Nord Buds", productID: nil)["buds_model"] as? String == "other")
+    precondition(Telemetry.modelName("OnePlus Nord Buds 4 Pro") == "OnePlus Nord Buds 4 Pro")   // was "OnePlus Nord Buds"
+    precondition(Telemetry.modelName("Alex's OnePlus Buds Pro 3") == "OnePlus Buds Pro 3")
+    precondition(Telemetry.modelName("OPPO Enco Air4 Pro") == "OPPO Enco Air4 Pro")
     let launched = Telemetry.payload(event: "app_launched")["properties"] as! [String: Any]
     precondition(launched["buds_model"] == nil && launched["product_id"] == nil)   // launch carries no buds data
     // Daily dedupe holds while a send is in flight (v0.3.2 sent connect_failed 6× in 1 ms); a failed send retries.
@@ -1219,7 +1388,7 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(l.productID == "063C14")
     // Failure reporting: no device paired → reason sent once; update compare.
     var reasons: [String] = []
-    let f = BudsLink(); f.deviceProvider = { nil }; f.onFailure = { reasons.append($0) }
+    let f = BudsLink(); f.deviceProvider = { nil }; f.onFailure = { r, _ in reasons.append(r) }
     f.ensureOpen()
     precondition(reasons.allSatisfy { $0 == "no_compatible_device" })
     precondition(Updater.isNewer("0.3.1", than: "0.3.0") && Updater.isNewer("v0.10.0", than: "0.9.9"))
@@ -1263,6 +1432,25 @@ if CommandLine.arguments.contains("--selftest") {
     Telemetry.enabled = false; precondition(!Telemetry.enabled)
     l.store.removePersistentDomain(forName: "budsdeck.selftest")
     print("selftest ok"); exit(0)
+}
+
+// `BudsDeck --probe [auto|gatt|rfcomm]`: connect, print what the buds report, exit. Diagnostics for
+// a model that fails to connect. `auto` is the app's own path: RFCOMM, then GATT after a 10 s timeout.
+// Launch it through LaunchServices: an RFCOMM open from a Terminal-launched process never reaches
+// bluetoothd (measured), so use `open -n -W --stdout out.txt BudsDeck.app --args --probe auto`.
+if let i = CommandLine.arguments.firstIndex(of: "--probe") {
+    let mode = CommandLine.arguments.dropFirst(i + 1).first ?? "auto"
+    let l = BudsLink()
+    l.store = UserDefaults(suiteName: "budsdeck.probe")!   // never touch the app's own transport memory
+    l.store.removePersistentDomain(forName: "budsdeck.probe")
+    l.forcedTransport = mode == "auto" ? nil : mode
+    l.onFailure = { r, x in print("failure:", r, x) }
+    l.refresh()
+    RunLoop.main.run(until: Date().addingTimeInterval(mode == "auto" ? 17 : 6))
+    print("transport:", l.viaGATT ? "gatt" : (l.channel?.isOpen() == true ? "rfcomm" : "none"),
+          "| product:", l.productID ?? "-", "| battery:", l.battery.mapValues(\.level), "| mode bit:", l.mode.map(String.init) ?? "-",
+          "| error:", l.lastError ?? "-")
+    exit(l.productID == nil ? 1 : 0)
 }
 
 // `BudsDeck --crash-test`: crash on purpose, to exercise crash reporting end to end.
