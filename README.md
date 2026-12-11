@@ -30,6 +30,7 @@ OnePlus earbuds are set up through HeyMelody, a phone app that has disappeared f
 
 - **Noise control:** Off, Noise Cancelling and Transparency, with ANC levels Adaptive, Max, Moderate and Mild
 - **Equalizer:** Balanced, Bold, Serenade and Bass presets, plus a 6-band custom EQ (62 Hz–16 kHz, ±6 dB) saved on the buds
+- **Smart mic switching:** music stays hi-fi while you dictate or use Shazam, because the Mac's mic does the listening. On FaceTime, Zoom, Teams, Slack, WhatsApp or Discord calls, the buds' clearer mic takes over. Switch between Auto, Mac and Buds in the panel
 - **Battery** for each bud and the case, with a charging indicator
 - **Native and light:** a Liquid Glass panel in the menu bar, a single 500 KB download
 - **Stays current:** tells you when an update is out; **Report a Problem…** opens a pre-filled GitHub issue
@@ -61,6 +62,20 @@ Requires **macOS 26 or later**, on Apple Silicon or Intel.
 Using it with other earbuds? [Open an issue](https://github.com/notacp/BudsDeck/issues/new) with what works, or use **Report a Problem…** in the app.
 
 ## FAQ
+
+<details>
+<summary><b>Music sounds muffled when an app uses the microphone</b></summary>
+
+Bluetooth can't carry hi-fi stereo and the earbuds' mic at the same time. While an app records from the buds, macOS switches them to a mono, 16 kHz call mode. OnePlus earbuds support no better mode on a Mac.
+
+The **Mic** switch in the panel handles this:
+
+- **Auto** (default): the Mac's mic listens, so music stays hi-fi. During a call in FaceTime, Zoom, Teams, Slack, WhatsApp, Discord, Skype or Webex, the buds' mic takes over, because it picks up your voice far better. It switches back a few seconds after the call. Calls in a browser (Google Meet and others) can't be told apart from browser dictation, so set **Buds** for those.
+- **Mac**: always the Mac's mic.
+- **Buds**: always the buds' mic, as macOS does by default.
+
+If you pick the buds' mic yourself in System Settings, BudsDeck keeps it until the buds reconnect. With the lid closed, the built-in mic is off, so BudsDeck leaves the buds' mic on. An app set to use a specific mic in its own settings ignores this switch. Macs without a built-in mic (Mac mini, Studio, Pro) stay on the buds' mic.
+</details>
 
 <details>
 <summary><b>Noise control won't change</b></summary>

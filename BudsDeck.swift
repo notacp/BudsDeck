@@ -9,6 +9,8 @@ import SwiftUI
 import IOBluetooth
 import CoreBluetooth
 import ServiceManagement
+import CoreAudio
+import IOKit
 
 // MARK: - Noise modes (bit index in the 0x0404 / 0x010C bitmap)
 
@@ -595,6 +597,168 @@ enum Updater {
     }
 }
 
+// MARK: - Mic routing
+
+/// Opening a Bluetooth headset's mic switches it from A2DP (stereo, 44.1/48 kHz) to HFP (mono,
+/// 16 kHz), so music drops to call quality whenever an app listens. OnePlus buds offer macOS no
+/// better call codec (bluetoothd "Stereo: 0" on Buds 3, 2026-12-11). Auto keeps the default input
+/// on the Mac's mic, and hands it to the buds while a call app records: on calls the buds' mic is
+/// far clearer (voice-band SNR ~50 dB vs ~7 dB for the raw MacBook mic at a desk).
+enum MicRouter {
+    enum Mode: String, CaseIterable { case auto = "Auto", mac = "Mac", buds = "Buds" }
+    struct Device: Equatable { var id: AudioObjectID; var transport: UInt32; var hasInput: Bool }
+    struct State { var mode: Mode; var inCall: Bool; var lidClosed: Bool; var userPickedBuds: Bool }
+
+    static func isBluetooth(_ d: Device) -> Bool {
+        [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(d.transport)
+    }
+
+    /// The input to switch to, or nil to leave the default alone.
+    static func target(current: Device?, devices: [Device], preferred: AudioObjectID?, _ s: State) -> AudioObjectID? {
+        guard let current else { return nil }
+        if s.mode == .buds || (s.mode == .auto && (s.inCall || s.userPickedBuds)) {
+            return isBluetooth(current) ? nil : devices.first { isBluetooth($0) && $0.hasInput }?.id
+        }
+        guard isBluetooth(current) else { return nil }
+        var inputs = devices.filter { $0.hasInput && !isBluetooth($0) }
+        // Apple disconnects the built-in mic in hardware while the lid is closed.
+        if s.lidClosed { inputs.removeAll { $0.transport == kAudioDeviceTransportTypeBuiltIn } }
+        return inputs.first { $0.id == preferred }?.id ?? inputs.first { $0.transport == kAudioDeviceTransportTypeBuiltIn }?.id
+    }
+
+    /// Apps whose recording means a call; prefix match covers their helper processes.
+    /// avconferenced carries FaceTime and iPhone calls. Browsers are left out: a Meet tab and
+    /// browser dictation look the same, so browser calls need the Buds setting.
+    static let callApps = ["com.apple.FaceTime", "com.apple.avconferenced", "us.zoom.", "com.microsoft.teams",
+                           "com.tinyspeck.slackmacgap", "net.whatsapp.", "desktop.WhatsApp", "com.hnc.Discord",
+                           "com.skype.", "Cisco-Systems.Spark", "com.cisco.webex"]
+    static func isCallApp(_ bundleID: String) -> Bool { callApps.contains { bundleID.hasPrefix($0) } }
+
+    static var mode: Mode {
+        get { Mode(rawValue: UserDefaults.standard.string(forKey: "micMode") ?? "") ?? .auto }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "micMode"); userPickedBuds = false; enforce() }
+    }
+    static var onChange: () -> Void = {}
+    private(set) static var inCall = false
+    private static var userPickedBuds = false
+    private static var lastSet: AudioObjectID?
+    private static var devicesChangedAt = Date.distantPast
+    private static var lastCallAt = Date.distantPast
+    private static let callGrace: TimeInterval = 3
+    private static var watched = Set<AudioObjectID>()
+
+    private static let system = AudioObjectID(kAudioObjectSystemObject)
+    private static func address(_ s: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: s, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+    /// A UInt32 property (device IDs, transport types, flags); 0 on error.
+    private static func read(_ obj: AudioObjectID, _ s: AudioObjectPropertySelector) -> UInt32 {
+        var a = address(s), v: UInt32 = 0, size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &v) == noErr ? v : 0
+    }
+    private static func string(_ obj: AudioObjectID, _ s: AudioObjectPropertySelector) -> String? {
+        var a = address(s), v: Unmanaged<CFString>?, size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &v) == noErr else { return nil }
+        return v?.takeRetainedValue() as String?
+    }
+    private static func objects(_ obj: AudioObjectID, _ s: AudioObjectPropertySelector) -> [AudioObjectID] {
+        var a = address(s), size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(obj, &a, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &ids)
+        return ids
+    }
+    private static func device(_ id: AudioObjectID) -> Device {
+        var a = address(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput), size: UInt32 = 0
+        AudioObjectGetPropertyDataSize(id, &a, 0, nil, &size)
+        return Device(id: id, transport: read(id, kAudioDevicePropertyTransportType), hasInput: size > 0)
+    }
+    private static func deviceID(uid: String) -> AudioObjectID {
+        objects(system, kAudioHardwarePropertyDevices).first { string($0, kAudioDevicePropertyDeviceUID) == uid } ?? 0
+    }
+    private static var lidClosed: Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        defer { IOObjectRelease(root) }
+        return IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Bool ?? false
+    }
+
+    /// Apply the mode to the current default input.
+    static func enforce() {
+        watchDevices()
+        let recording = objects(system, kAudioHardwarePropertyProcessObjectList).contains { p in
+            read(p, kAudioProcessPropertyIsRunningInput) != 0 && string(p, kAudioProcessPropertyBundleID).map(isCallApp) == true
+        }
+        // A call app stops IO for a moment while it moves to the buds' mic; without this grace
+        // period the mic flipped back and forth 4 times in 1.2 s (measured).
+        if recording { lastCallAt = Date() }
+        inCall = Date().timeIntervalSince(lastCallAt) < callGrace
+        if inCall && !recording { DispatchQueue.main.asyncAfter(deadline: .now() + callGrace) { enforce() } }
+        let current = read(system, kAudioHardwarePropertyDefaultInputDevice)
+        let preferred = UserDefaults.standard.string(forKey: "micPreferredUID").map { deviceID(uid: $0) }
+        let state = State(mode: mode, inCall: inCall, lidClosed: lidClosed, userPickedBuds: userPickedBuds)
+        if current != 0, var t = target(current: device(current), devices: objects(system, kAudioHardwarePropertyDevices).map(device),
+                                        preferred: preferred, state) {
+            lastSet = t
+            var a = address(kAudioHardwarePropertyDefaultInputDevice)
+            AudioObjectSetPropertyData(system, &a, 0, nil, UInt32(MemoryLayout<AudioObjectID>.size), &t)
+        }
+        onChange()
+    }
+
+    /// A process starting to record sends no notification of its own (measured 2026-12-11), but the
+    /// device it records from does: re-check the processes whenever any device starts or stops IO.
+    // shortcut: listeners on removed devices are never released (a few bytes each); prune if it ever matters.
+    private static func watchDevices() {
+        for d in objects(system, kAudioHardwarePropertyDevices) where watched.insert(d).inserted {
+            var a = address(kAudioDevicePropertyDeviceIsRunningSomewhere)
+            AudioObjectAddPropertyListenerBlock(d, &a, .main) { _, _ in enforce() }
+        }
+    }
+
+    /// Who changed the default input? macOS does it together with a device appearing or leaving
+    /// (measured: same callback batch on connect); otherwise the user picked it in Sound settings.
+    private static func defaultInputChanged() {
+        let now = read(system, kAudioHardwarePropertyDefaultInputDevice)
+        if now == lastSet { lastSet = nil; return onChange() }
+        // Deferred: the device-list callback of a connect can arrive after this one.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            let picked = device(now)
+            if Date().timeIntervalSince(devicesChangedAt) < 2 {
+                if isBluetooth(picked) { userPickedBuds = false }   // buds just connected: route by mode
+            } else if isBluetooth(picked) {
+                userPickedBuds = true                               // the user chose the buds: keep them until reconnect
+            } else if let uid = string(now, kAudioDevicePropertyDeviceUID) {
+                userPickedBuds = false
+                UserDefaults.standard.set(uid, forKey: "micPreferredUID")
+            }
+            enforce()
+        }
+    }
+
+    static func start() {
+        var d = address(kAudioHardwarePropertyDevices), i = address(kAudioHardwarePropertyDefaultInputDevice)
+        var p = address(kAudioHardwarePropertyProcessObjectList)
+        AudioObjectAddPropertyListenerBlock(system, &d, .main) { _, _ in devicesChangedAt = Date(); enforce() }
+        AudioObjectAddPropertyListenerBlock(system, &i, .main) { _, _ in defaultInputChanged() }
+        AudioObjectAddPropertyListenerBlock(system, &p, .main) { _, _ in enforce() }
+        // Closing the lid on an external display changes the screens and kills the built-in mic.
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in enforce() }
+        enforce()
+    }
+
+    /// One line for the panel: which mic is live and what it does to the music.
+    static var status: String {
+        let current = device(read(system, kAudioHardwarePropertyDefaultInputDevice))
+        guard isBluetooth(current) else {
+            return "\(string(current.id, kAudioObjectPropertyName) ?? "Mac mic") in use · music stays hi-fi"
+        }
+        if inCall { return "On a call · using the buds' mic" }
+        if mode != .buds && lidClosed { return "Lid closed · using the buds' mic" }
+        return "Buds' mic · music drops to call quality while it records"
+    }
+}
+
 // MARK: - Glass panel UI (macOS 26+ Liquid Glass)
 
 /// Bridges BudsLink's callbacks into SwiftUI.
@@ -617,6 +781,8 @@ final class BudsModel: ObservableObject {
             let buds = Telemetry.budsProps(name: self?.link.device?.name, productID: self?.link.productID)
             Telemetry.captureDaily("connect_failed", key: "connect_failed-" + reason, extra: buds.merging(["reason": reason]) { $1 })
         }
+        MicRouter.onChange = { [weak self] in self?.objectWillChange.send() }
+        MicRouter.start()
         // Defer the first refresh: publishing during @StateObject init is not allowed.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -889,6 +1055,15 @@ struct Panel: View {
                 }
 
                 EQSection(model: model)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("Mic", selection: Binding(get: { MicRouter.mode }, set: { MicRouter.mode = $0 })) {
+                        ForEach(MicRouter.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .help("Auto: the Mac's mic keeps music hi-fi; the buds' mic takes over during calls.")
+                    Text(MicRouter.status).font(.caption).foregroundStyle(.secondary)
+                }
             }
 
             if model.bluetoothDenied {
@@ -1063,6 +1238,28 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(!CrashReporter.summary(crash).contains("/Users"))
     let report = ProblemReport.url(budsName: "Alex's OnePlus Buds 3", productID: "063C14", lastFailure: "timeout", lastCrash: nil).absoluteString
     precondition(!report.contains("Alex") && report.contains("063C14"))
+    // Mic routing: Auto = Mac mic, buds on calls; lid closed never picks the dead built-in mic.
+    let bt = MicRouter.Device(id: 7, transport: kAudioDeviceTransportTypeBluetooth, hasInput: true)
+    let mac = MicRouter.Device(id: 2, transport: kAudioDeviceTransportTypeBuiltIn, hasInput: true)
+    let speaker = MicRouter.Device(id: 3, transport: kAudioDeviceTransportTypeBuiltIn, hasInput: false)
+    let usb = MicRouter.Device(id: 4, transport: kAudioDeviceTransportTypeUSB, hasInput: true)
+    let all = [speaker, bt, mac, usb]
+    func st(_ m: MicRouter.Mode, call: Bool = false, lid: Bool = false, picked: Bool = false) -> MicRouter.State {
+        .init(mode: m, inCall: call, lidClosed: lid, userPickedBuds: picked)
+    }
+    precondition(MicRouter.target(current: bt, devices: all, preferred: nil, st(.auto)) == 2)
+    precondition(MicRouter.target(current: bt, devices: all, preferred: 4, st(.auto)) == 4)          // previous USB mic wins
+    precondition(MicRouter.target(current: mac, devices: all, preferred: nil, st(.auto, call: true)) == 7)
+    precondition(MicRouter.target(current: bt, devices: all, preferred: nil, st(.auto, call: true)) == nil)
+    precondition(MicRouter.target(current: bt, devices: all, preferred: nil, st(.auto, picked: true)) == nil)
+    precondition(MicRouter.target(current: bt, devices: all, preferred: nil, st(.auto, lid: true)) == nil)
+    precondition(MicRouter.target(current: bt, devices: all, preferred: 4, st(.auto, lid: true)) == 4)
+    precondition(MicRouter.target(current: bt, devices: all, preferred: nil, st(.mac, call: true)) == 2)
+    precondition(MicRouter.target(current: mac, devices: all, preferred: nil, st(.buds)) == 7)
+    precondition(MicRouter.target(current: usb, devices: all, preferred: nil, st(.auto)) == nil)
+    precondition(MicRouter.target(current: bt, devices: [speaker, bt], preferred: nil, st(.auto)) == nil)  // Mac mini
+    precondition(MicRouter.isCallApp("us.zoom.xos") && MicRouter.isCallApp("com.microsoft.teams2"))
+    precondition(!MicRouter.isCallApp("com.electron.wispr-flow.helper") && !MicRouter.isCallApp("com.google.Chrome.helper"))
     Telemetry.enabled = false; precondition(!Telemetry.enabled)
     l.store.removePersistentDomain(forName: "budsdeck.selftest")
     print("selftest ok"); exit(0)
