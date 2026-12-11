@@ -420,8 +420,16 @@ enum Telemetry {
         let day = ISO8601DateFormatter.string(from: Date(), timeZone: .gmt, formatOptions: [.withFullDate])
         let dedupe = "sent-" + (key ?? event)
         guard store.string(forKey: dedupe) != day else { return }
-        post(payload(event: event, extra: extra)) { store.set(day, forKey: dedupe) }
+        // Claim the day before sending, so calls made while this request is in flight skip.
+        // Release it on failure so a later call retries.
+        store.set(day, forKey: dedupe)
+        send(payload(event: event, extra: extra)) { ok in
+            if !ok, store.string(forKey: dedupe) == day { store.removeObject(forKey: dedupe) }
+        }
     }
+
+    /// Network send; replaced by the selftest.
+    static var send: ([String: Any], @escaping (Bool) -> Void) -> Void = post
 
     /// A crash from a previous run, as a PostHog Error Tracking `$exception`. Only the crash
     /// type, signal and BudsDeck's own function names are sent (no file paths, no memory).
@@ -435,23 +443,22 @@ enum Telemetry {
             "mechanism": ["handled": false, "synthetic": false, "type": "crash"],
             "stacktrace": ["type": "raw", "frames": frames],  // PostHog resolves raw frames itself
         ]
-        post(payload(event: "$exception", extra: [
+        send(payload(event: "$exception", extra: [
             "$exception_list": [exc],
             "$exception_fingerprint": ([c.type] + c.frames.prefix(3)).joined(separator: "|"),
             "$issue_name": "\(c.type) in \(c.frames.first ?? "BudsDeck")",
             "crashed_app_version": c.appVersion,
-        ]))
+        ])) { _ in }
     }
 
-    private static func post(_ payload: [String: Any], onSuccess: @escaping () -> Void = {}) {
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    private static func post(_ payload: [String: Any], done: @escaping (Bool) -> Void) {
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return done(false) }
         var req = URLRequest(url: URL(string: host + "/i/v0/e/")!)
         req.httpMethod = "POST"; req.httpBody = body
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         URLSession.shared.dataTask(with: req) { _, resp, _ in
-            if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                DispatchQueue.main.async(execute: onSuccess)
-            }
+            let ok = (resp as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
+            DispatchQueue.main.async { done(ok) }
         }.resume()
     }
 }
@@ -1021,6 +1028,17 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(Telemetry.budsProps(name: "Sam's Nord Buds", productID: nil)["buds_model"] as? String == "other")
     let launched = Telemetry.payload(event: "app_launched")["properties"] as! [String: Any]
     precondition(launched["buds_model"] == nil && launched["product_id"] == nil)   // launch carries no buds data
+    // Daily dedupe holds while a send is in flight (v0.3.2 sent connect_failed 6× in 1 ms); a failed send retries.
+    var pending: [(Bool) -> Void] = []
+    Telemetry.send = { _, done in pending.append(done) }
+    Telemetry.store.removeObject(forKey: "sent-dedupe_test")
+    for _ in 0..<3 { Telemetry.captureDaily("dedupe_test") }
+    precondition(pending.count == 1)
+    pending[0](false); Telemetry.captureDaily("dedupe_test")
+    precondition(pending.count == 2)
+    pending[1](true); Telemetry.captureDaily("dedupe_test")
+    precondition(pending.count == 2)
+    Telemetry.store.removeObject(forKey: "sent-dedupe_test")
     // Product ID: real 0x8103 reply from Buds 3 ("00 14 3C 06").
     feed2(l, [0xAA, 0x0B, 0, 0, 0x03, 0x81, 0x04, 0x04, 0x00, 0x00, 0x14, 0x3C, 0x06])
     precondition(l.productID == "063C14")
